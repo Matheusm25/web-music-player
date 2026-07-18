@@ -9,7 +9,31 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
-import { Play, Pause, RotateCcw, Upload, Repeat, Music, Volume2, Clock, SkipBack, SkipForward } from "lucide-react"
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import {
+  Play,
+  Pause,
+  RotateCcw,
+  Upload,
+  Repeat,
+  Music,
+  Volume2,
+  Clock,
+  SkipBack,
+  SkipForward,
+  Search,
+  Save,
+  Database,
+} from "lucide-react"
+
+type SongItem = {
+  id: string
+  title: string
+  artist?: string | null
+  album?: string | null
+}
+
+const API_BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8080").replace(/\/$/, "")
 
 export default function MusicPlayer() {
   const audioRef = useRef<HTMLAudioElement>(null)
@@ -21,12 +45,53 @@ export default function MusicPlayer() {
   const [playbackRate, setPlaybackRate] = useState(1)
   const [volume, setVolume] = useState(1)
   const [audioFile, setAudioFile] = useState<string | null>(null)
+  const [selectedFile, setSelectedFile] = useState<File | null>(null)
   const [fileName, setFileName] = useState<string>("")
+
+  const [songTitle, setSongTitle] = useState("")
+  const [songArtist, setSongArtist] = useState("")
+  const [songAlbum, setSongAlbum] = useState("")
+  const [isSavingSong, setIsSavingSong] = useState(false)
+  const [libraryQuery, setLibraryQuery] = useState("")
+  const [isSearchingSongs, setIsSearchingSongs] = useState(false)
+  const [librarySongs, setLibrarySongs] = useState<SongItem[]>([])
+  const [libraryStatus, setLibraryStatus] = useState("Use a busca para explorar suas musicas salvas.")
+  const [activeRemoteSongId, setActiveRemoteSongId] = useState<string | null>(null)
+  const [isLibraryOpen, setIsLibraryOpen] = useState(false)
+
+  useEffect(() => {
+    const query = libraryQuery.trim()
+
+    if (query.length === 0) {
+      setLibrarySongs([])
+      setLibraryStatus("Use a busca para explorar suas musicas salvas.")
+      return
+    }
+
+    if (query.length <= 3) {
+      setLibraryStatus("Digite pelo menos 4 caracteres para buscar.")
+      return
+    }
+
+    const timeoutId = window.setTimeout(() => {
+      void searchSongs(query)
+    }, 300)
+
+    return () => window.clearTimeout(timeoutId)
+  }, [libraryQuery])
 
   // Loop controls
   const [loopStart, setLoopStart] = useState(0)
   const [loopEnd, setLoopEnd] = useState(0)
   const [isLooping, setIsLooping] = useState(false)
+
+  useEffect(() => {
+    return () => {
+      if (audioFile?.startsWith("blob:")) {
+        URL.revokeObjectURL(audioFile)
+      }
+    }
+  }, [audioFile])
 
   useEffect(() => {
     const audio = audioRef.current
@@ -69,16 +134,187 @@ export default function MusicPlayer() {
     audio.volume = volume
   }, [volume])
 
+  const toBrowserReachableUrl = (rawUrl: string) => {
+    try {
+      const parsed = new URL(rawUrl)
+      if (parsed.hostname === "minio") {
+        parsed.hostname = "localhost"
+        if (!parsed.port) {
+          parsed.port = "9000"
+        }
+      }
+      return parsed.toString()
+    } catch {
+      return rawUrl
+    }
+  }
+
+  const requestApi = async <T,>(path: string, options: RequestInit = {}): Promise<T> => {
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      ...options,
+      headers: {
+        "Content-Type": "application/json",
+        ...(options.headers || {}),
+      },
+    })
+
+    const text = await response.text()
+    let data: unknown = text
+
+    if (text) {
+      try {
+        data = JSON.parse(text)
+      } catch {
+        data = text
+      }
+    }
+
+    if (!response.ok) {
+      const errorMessage =
+        typeof data === "object" && data !== null && "error" in data
+          ? String((data as { error?: string }).error || `${response.status} ${response.statusText}`)
+          : `${response.status} ${response.statusText}`
+      throw new Error(errorMessage)
+    }
+
+    return data as T
+  }
+
+  const normalizeSongs = (payload: unknown): SongItem[] => {
+    if (Array.isArray(payload)) {
+      return payload.filter((item): item is SongItem => !!item && typeof item === "object" && "id" in item && "title" in item)
+    }
+
+    if (payload && typeof payload === "object") {
+      const candidate = payload as { items?: SongItem[]; songs?: SongItem[]; data?: SongItem[] }
+      if (Array.isArray(candidate.items)) return candidate.items
+      if (Array.isArray(candidate.songs)) return candidate.songs
+      if (Array.isArray(candidate.data)) return candidate.data
+    }
+
+    return []
+  }
+
   const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
     if (file) {
       const url = URL.createObjectURL(file)
+      if (audioFile?.startsWith("blob:")) {
+        URL.revokeObjectURL(audioFile)
+      }
       setAudioFile(url)
+      setSelectedFile(file)
       setFileName(file.name)
+      setSongTitle(file.name.replace(/\.[^/.]+$/, ""))
+      setActiveRemoteSongId(null)
       setIsPlaying(false)
       setCurrentTime(0)
       setLoopStart(0)
       setLoopEnd(0)
+    }
+  }
+
+  const saveCurrentSong = async () => {
+    if (!selectedFile) {
+      setLibraryStatus("Selecione uma musica local antes de salvar.")
+      return
+    }
+
+    setIsSavingSong(true)
+    setLibraryStatus("Criando upload...")
+
+    try {
+      const uploadResult = await requestApi<{ uploadId: string; uploadUrl: string; storageKey: string }>("/uploads/", {
+        method: "POST",
+        body: JSON.stringify({
+          filename: selectedFile.name,
+          contentType: selectedFile.type || "audio/mpeg",
+        }),
+      })
+
+      const uploadUrl = toBrowserReachableUrl(uploadResult.uploadUrl)
+      const directUploadResponse = await fetch(uploadUrl, {
+        method: "PUT",
+        headers: {
+          "Content-Type": selectedFile.type || "application/octet-stream",
+        },
+        body: selectedFile,
+      })
+
+      if (!directUploadResponse.ok) {
+        const proxyUploadResponse = await fetch(`${API_BASE_URL}/uploads/${encodeURIComponent(uploadResult.uploadId)}/proxy`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": selectedFile.type || "application/octet-stream",
+          },
+          body: selectedFile,
+        })
+
+        if (!proxyUploadResponse.ok) {
+          const proxyText = await proxyUploadResponse.text()
+          throw new Error(`Falha no upload via proxy: ${proxyUploadResponse.status} ${proxyText}`)
+        }
+      }
+
+      const createdSong = await requestApi<SongItem>("/songs/", {
+        method: "POST",
+        body: JSON.stringify({
+          uploadId: uploadResult.uploadId,
+          title: songTitle.trim() || selectedFile.name.replace(/\.[^/.]+$/, ""),
+          artist: songArtist.trim() || null,
+          album: songAlbum.trim() || null,
+        }),
+      })
+
+      setActiveRemoteSongId(createdSong.id)
+      setLibraryStatus(`Musica salva com sucesso: ${createdSong.title}`)
+      await searchSongs(libraryQuery)
+    } catch (error) {
+      setLibraryStatus(error instanceof Error ? error.message : "Falha ao salvar musica.")
+    } finally {
+      setIsSavingSong(false)
+    }
+  }
+
+  const searchSongs = async (query: string) => {
+    setIsSearchingSongs(true)
+    try {
+      const encoded = encodeURIComponent(query.trim())
+      const result = await requestApi<unknown>(`/songs/?q=${encoded}&limit=20&offset=0`, { method: "GET" })
+      const songs = normalizeSongs(result)
+      setLibrarySongs(songs)
+      setLibraryStatus(`${songs.length} musica(s) encontrada(s).`)
+    } catch (error) {
+      setLibraryStatus(error instanceof Error ? error.message : "Falha ao buscar musicas.")
+    } finally {
+      setIsSearchingSongs(false)
+    }
+  }
+
+  const loadSongFromLibrary = async (song: SongItem) => {
+    try {
+      const stream = await requestApi<{ url: string }>(`/songs/${song.id}/stream`, { method: "GET" })
+      const streamUrl = toBrowserReachableUrl(stream.url)
+
+      if (audioFile?.startsWith("blob:")) {
+        URL.revokeObjectURL(audioFile)
+      }
+
+      setAudioFile(streamUrl)
+      setSelectedFile(null)
+      setFileName(song.artist ? `${song.title} - ${song.artist}` : song.title)
+      setSongTitle(song.title)
+      setSongArtist(song.artist || "")
+      setSongAlbum(song.album || "")
+      setActiveRemoteSongId(song.id)
+      setIsPlaying(false)
+      setCurrentTime(0)
+      setLoopStart(0)
+      setLoopEnd(0)
+      setLibraryStatus(`Carregada: ${song.title}`)
+      setIsLibraryOpen(false)
+    } catch (error) {
+      setLibraryStatus(error instanceof Error ? error.message : "Falha ao carregar stream da musica.")
     }
   }
 
@@ -214,7 +450,7 @@ export default function MusicPlayer() {
                     </div>
                     <div className="text-center">
                       <div className="font-semibold text-sm sm:text-lg">Choose Audio File</div>
-                      <div className="text-xs sm:text-sm text-slate-400 mt-1">Drag & drop or click to browse</div>
+                      <div className="text-xs sm:text-sm text-slate-400 mt-1">Click to browse and load locally</div>
                     </div>
                   </div>
                 </Button>
@@ -235,6 +471,10 @@ export default function MusicPlayer() {
                     <span>Loop Sections</span>
                   </div>
                 </div>
+              </div>
+
+              <div className="text-center">
+                <p className="text-xs text-slate-500">Depois de carregar, voce pode salvar no backend e pesquisar sua biblioteca.</p>
               </div>
             </div>
           </div>
@@ -258,7 +498,7 @@ export default function MusicPlayer() {
                         <Music className="w-4 h-4 text-green-400 flex-shrink-0" />
                         <span className="text-slate-200 font-medium truncate text-sm sm:text-base">{fileName}</span>
                         <Badge variant="secondary" className="bg-green-500/20 text-green-400 text-xs flex-shrink-0">
-                          Loaded
+                          {selectedFile ? "Local" : "Streaming"}
                         </Badge>
                       </div>
                       <Button
@@ -542,6 +782,156 @@ export default function MusicPlayer() {
           </div>
         )}
       </div>
+
+      <Dialog open={isLibraryOpen} onOpenChange={setIsLibraryOpen}>
+        <DialogTrigger asChild>
+          <Button
+            className="fixed right-4 bottom-4 sm:right-6 sm:bottom-6 z-40 h-12 px-4 rounded-full bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600 shadow-lg shadow-purple-900/40"
+          >
+            <Database className="w-4 h-4 mr-2" />
+            Library
+          </Button>
+        </DialogTrigger>
+
+        <DialogContent className="max-w-3xl border-slate-700 bg-slate-900/95 text-slate-100 backdrop-blur-sm p-0 overflow-hidden">
+          <DialogHeader className="px-5 sm:px-6 pt-5 sm:pt-6 pb-3 border-b border-slate-700/80 bg-gradient-to-r from-slate-900 to-slate-800/90">
+            <DialogTitle className="text-base sm:text-lg flex items-center gap-2">
+              <Database className="w-4 h-4 text-purple-300" />
+              Saved Music Library
+            </DialogTitle>
+          </DialogHeader>
+
+          <div className="p-5 sm:p-6 space-y-5 max-h-[75vh] overflow-auto">
+            <div className="rounded-xl border border-slate-700 bg-gradient-to-r from-slate-900/70 to-slate-800/40 p-4 sm:p-5 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm sm:text-base font-semibold text-slate-100">Search Saved Tracks</p>
+                  <p className="text-xs text-slate-400">Find a song and load it directly into the player</p>
+                </div>
+                <Badge variant="secondary" className="bg-purple-500/20 text-purple-300">
+                  {librarySongs.length} result(s)
+                </Badge>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                <Input
+                  value={libraryQuery}
+                  onChange={(event) => setLibraryQuery(event.target.value)}
+                  placeholder="Ex: queen"
+                  className="bg-slate-800/50 border-slate-600 text-slate-200"
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      void searchSongs(libraryQuery)
+                    }
+                  }}
+                />
+                <Button
+                  onClick={() => searchSongs(libraryQuery)}
+                  disabled={isSearchingSongs || libraryQuery.trim().length <= 3}
+                  className="bg-gradient-to-r from-slate-700 to-slate-600 hover:from-slate-600 hover:to-slate-500 text-slate-100 sm:min-w-32"
+                >
+                  <Search className="w-4 h-4 mr-2" />
+                  {isSearchingSongs ? "Buscando..." : "Buscar"}
+                </Button>
+              </div>
+
+              <div className="rounded-lg border border-slate-700 bg-slate-900/50 p-3 space-y-2 max-h-72 overflow-auto">
+                {librarySongs.length === 0 ? (
+                  <p className="text-sm text-slate-400">Nenhuma musica carregada na busca.</p>
+                ) : (
+                  librarySongs.map((song) => (
+                    <div
+                      key={song.id}
+                      className={
+                        activeRemoteSongId === song.id
+                          ? "flex items-center justify-between gap-3 p-3 rounded-md bg-gradient-to-r from-purple-900/40 to-pink-900/30 border border-purple-500/40"
+                          : "flex items-center justify-between gap-3 p-3 rounded-md bg-slate-800/50 border border-slate-700"
+                      }
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-slate-200 truncate">{song.title}</p>
+                        <p className="text-xs text-slate-400 truncate">
+                          {song.artist || "Artista desconhecido"}
+                          {song.album ? ` · ${song.album}` : ""}
+                        </p>
+                      </div>
+                      <Button
+                        size="sm"
+                        onClick={() => loadSongFromLibrary(song)}
+                        variant={activeRemoteSongId === song.id ? "default" : "outline"}
+                        className={
+                          activeRemoteSongId === song.id
+                            ? "bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600"
+                            : "border-slate-600 bg-slate-800/40 hover:bg-slate-700/50 text-slate-300"
+                        }
+                      >
+                        Play
+                      </Button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {selectedFile ? (
+              <div className="rounded-xl border border-slate-700 bg-slate-900/45 p-4 sm:p-5 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Save className="w-4 h-4 text-pink-400" />
+                    <p className="text-sm sm:text-base font-semibold text-slate-100">Save Current Local Track</p>
+                  </div>
+                  <Badge variant="secondary" className="bg-green-500/20 text-green-300">
+                    {selectedFile.name}
+                  </Badge>
+                </div>
+
+                <div className="space-y-2">
+                  <Label className="text-slate-300">Titulo</Label>
+                  <Input
+                    value={songTitle}
+                    onChange={(event) => setSongTitle(event.target.value)}
+                    placeholder="Nome da musica"
+                    className="bg-slate-800/40 border-slate-600 text-slate-200"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-2">
+                    <Label className="text-slate-300">Artista</Label>
+                    <Input
+                      value={songArtist}
+                      onChange={(event) => setSongArtist(event.target.value)}
+                      placeholder="Artista"
+                      className="bg-slate-800/40 border-slate-600 text-slate-200"
+                    />
+                  </div>
+
+                  <div className="space-y-2">
+                    <Label className="text-slate-300">Album</Label>
+                    <Input
+                      value={songAlbum}
+                      onChange={(event) => setSongAlbum(event.target.value)}
+                      placeholder="Album"
+                      className="bg-slate-800/40 border-slate-600 text-slate-200"
+                    />
+                  </div>
+                </div>
+
+                <Button
+                  onClick={saveCurrentSong}
+                  disabled={isSavingSong}
+                  className="w-full sm:w-auto bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600"
+                >
+                  <Save className="w-4 h-4 mr-2" />
+                  {isSavingSong ? "Salvando..." : "Salvar musica atual"}
+                </Button>
+              </div>
+            ) : null}
+
+            <div className="rounded-md bg-slate-900/50 border border-slate-700 px-3 py-2 text-sm text-slate-300">{libraryStatus}</div>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
