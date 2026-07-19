@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-music-player
+  namespace: homelab
+
+spec:
+  replicas: 1
+
+  selector:
+    matchLabels:
+      app: web-music-player
+
+  template:
+    metadata:
+      labels:
+        app: web-music-player
+
+    spec:
+      containers:
+        - name: web-music-player
+          image: web-music-player:local
+          imagePullPolicy: Never
+
+          ports:
+            - containerPort: 80
