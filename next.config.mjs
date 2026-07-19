@@ -1,9 +1,16 @@
 /** @type {import('next').NextConfig} */
+const isGithubPages = process.env.GITHUB_PAGES === 'true'
+const basePath = '/web-music-player'
+
 const nextConfig = {
-  // output: 'export',
-  // distDir: 'dist',
-  // basePath: '/web-music-player',
-  // assetPrefix: '/web-music-player/',
+  output: 'export',
+  distDir: 'dist',
+  ...(isGithubPages
+    ? {
+        basePath,
+        assetPrefix: `${basePath}/`,
+      }
+    : {}),
   eslint: {
     ignoreDuringBuilds: true,
   },
