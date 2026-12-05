@@ -24,6 +24,7 @@ import {
   Search,
   Save,
   Database,
+  Download,
 } from "lucide-react"
 
 type SongItem = {
@@ -396,6 +397,23 @@ export default function MusicPlayer() {
 
   const getProgressPercentage = () => {
     return duration > 0 ? (currentTime / duration) * 100 : 0
+  }
+
+  const downloadSong = async (song: SongItem) => {
+    try {
+      const download = await requestApi<{ url: string; filename: string }>(`/songs/${song.id}/download`, { method: "GET" })
+      const downloadUrl = toBrowserReachableUrl(download.url)
+      const link = document.createElement("a")
+      link.href = downloadUrl
+      link.download = download.filename
+      link.rel = "noopener"
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      setLibraryStatus(`Iniciando download: ${download.filename}`)
+    } catch (error) {
+      setLibraryStatus(error instanceof Error ? error.message : "Falha ao iniciar o download da musica.")
+    }
   }
 
   return (
@@ -855,18 +873,29 @@ export default function MusicPlayer() {
                           {song.album ? ` · ${song.album}` : ""}
                         </p>
                       </div>
-                      <Button
-                        size="sm"
-                        onClick={() => loadSongFromLibrary(song)}
-                        variant={activeRemoteSongId === song.id ? "default" : "outline"}
-                        className={
-                          activeRemoteSongId === song.id
-                            ? "bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600"
-                            : "border-slate-600 bg-slate-800/40 hover:bg-slate-700/50 text-slate-300"
-                        }
-                      >
-                        Play
-                      </Button>
+                      <div className="flex gap-2">
+                        <Button
+                          size="sm"
+                          onClick={() => loadSongFromLibrary(song)}
+                          variant={activeRemoteSongId === song.id ? "default" : "outline"}
+                          className={
+                            activeRemoteSongId === song.id
+                              ? "bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600"
+                              : "border-slate-600 bg-slate-800/40 hover:bg-slate-700/50 text-slate-300"
+                          }
+                        >
+                          Play
+                        </Button>
+                        <Button
+                          size="sm"
+                          onClick={() => downloadSong(song)}
+                          variant="outline"
+                          className="border-slate-600 bg-slate-800/50 hover:bg-slate-700 text-slate-300"
+                        >
+                          <Download className="w-4 h-4 mr-1" />
+                          Download
+                        </Button>
+                      </div>
                     </div>
                   ))
                 )}
